@@ -1,351 +1,165 @@
-# Sovereign CI — calls reusable workflow from paiml/.github
-# Change once in paiml/.github → applies to all repos
-#
-# Jobs provided by sovereign-ci.yml:
-#   test: cargo test --lib (self-hosted clean-room)
-#   lint: cargo clippy --all-targets -- -D warnings + cargo fmt --check
-#   coverage: cargo llvm-cov + codecov upload
-#   security: cargo audit (ubuntu-latest, continue-on-error)
-#   provenance: SLSA attest-build-provenance
-#   gate: aggregates test+lint results
 name: CI
-
-on:
+'on':
   push:
-    branches: [main, master]
+    branches:
+    - main
+    - master
   pull_request:
-    branches: [main, master]
-  workflow_dispatch:
-
+    branches:
+    - main
+    - master
+  workflow_dispatch: null
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
-
 jobs:
   ci:
     uses: paiml/.github/.github/workflows/sovereign-ci.yml@main
     with:
       repo: ${{ github.event.repository.name }}
-      # Phase 3 pilot (heavy workload) — build-performance.md §7 Phase 3.
-      # APR-MONO monorepo: 879+ compile units, largest dep graph in the fleet.
-      # Highest expected sccache hit-rate lift; without it each PR cold-compiles
-      # in its per-PR-per-run target dir
-      # (`/mnt/nvme-raid0/targets/aprender-ci/<PR>/run-<RUN_ID>`)
-      # for ~34min, leaving only ~4min for tests inside the 40min timeout —
-      # the entire merge queue saturates.
-      #
-      # 2026-05-15: target-dir path bumped from `aprender-ci/<PR>` to
-      # `aprender-ci/<PR>/run-<RUN_ID>` to break the cancel-corrupt-state
-      # race introduced by the prior per-PR fix (paiml/.github#31,
-      # 2026-04-23). `concurrency.cancel-in-progress: true` + persistent
-      # per-PR mount = the SIGTERM→SIGKILL window of a dying old cargo
-      # corrupted `/workspace/target/debug/deps/` for the new run that
-      # mounted the same host path. sccache stays on its own mount, so
-      # cross-run cache effectiveness is preserved; only cargo-incremental
-      # state (small fraction of total compile) is lost per new run.
-      #
-      # 2026-04-19: temporarily disabled — sovereign-ci:stable container image
-      # was missing the `rustc-sccache` wrapper script. Fixed upstream in
-      # paiml/infra commit f4fccf9 (PR #66, "use exec script not symlink").
-      # 2026-05-12: re-enabled — image verified to ship `/usr/local/bin/rustc-sccache`
-      # (sccache 0.14.0), shared cache at `/home/noah/data/sccache` (warm, ~11GB).
       enable_sccache: true
       use_nextest: true
     secrets: inherit
-
-  # APR-MONO: Workspace-wide test (all 75 crates)
-  #
-  # 2026-05-13: Refactored from GH Actions `container:` syntax (which forces an
-  # unconditional `docker pull` with only 3 retries / ~6s total backoff) to
-  # explicit `docker run` steps with a 15-attempt linear-backoff pull retry.
-  # The previous design conflated "image is required" with "registry must be
-  # reachable at pull time" — when `localhost:5000` blipped (registry restart,
-  # network reload), the pull failed and the whole job died after ~25s. This
-  # refactor preserves the same execution semantics (same image, same volume
-  # mounts, same env) but moves the pull into a step the workflow controls,
-  # giving us up to ~13 minutes of retry headroom before declaring the
-  # registry unreachable. Mirrored in the `mutants` job below.
   workspace-test:
-    runs-on: [self-hosted, X64, Linux]
-    timeout-minutes: 85  # bumped to match 75min step + 10min overhead
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
     env:
       IMAGE: localhost:5000/sovereign-ci:stable
       PR_OR_REF: ${{ github.event.pull_request.number || github.ref_name }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Pull sovereign-ci image (with retry + local-cache fallback)
-        # Self-hosted runner's local Docker registry at localhost:5000 is
-        # occasionally restarting OR experiencing extended outages
-        # (paiml/infra ops). Two layers of resilience:
-        #   1. Check the local Docker daemon cache first — the image was
-        #      successfully pulled on a prior run, so it's almost certainly
-        #      still in the cache (Docker doesn't GC images unless `prune`
-        #      is run). If present, skip the pull entirely; this makes the
-        #      workflow registry-outage-tolerant.
-        #   2. Otherwise, try to pull with 15-attempt linear-backoff retry
-        #      (~13min total) — plenty for any normal restart cycle.
-        # The local-cache path accepts slight staleness as the price of
-        # registry-outage tolerance. paiml/infra:machines/intel/sovereign-
-        # ci/rebuild.sh rebuilds the stable tag nightly so any drift gets
-        # corrected within 24h on the next successful pull.
-        run: |
-          if docker image inspect "$IMAGE" > /dev/null 2>&1; then
-            echo "Image $IMAGE already cached locally — skipping pull"
-            echo "(local cache is registry-outage-tolerant; nightly rebuild keeps it fresh)"
-            exit 0
-          fi
-          max_attempts=15
-          delay=4
-          for i in $(seq 1 $max_attempts); do
-            if docker pull "$IMAGE"; then
-              echo "Image pulled successfully on attempt $i"
-              exit 0
-            fi
-            if [ $i -eq $max_attempts ]; then
-              echo "::error::Registry localhost:5000 unreachable after $max_attempts attempts (~13min) AND image not in local cache"
-              echo "::error::Suggests paiml/infra runner-side registry restart + initial image seed needed"
-              exit 1
-            fi
-            echo "Pull attempt $i/$max_attempts failed; sleeping ${delay}s"
-            sleep "$delay"
-            delay=$((delay + 6))  # linear backoff: 4,10,16,22,28,34,...
-          done
-      - name: Pre-flight target-dir consistency check
-        # Root cause (five-whys):
-        #   1. Why does workspace-test sometimes fail with "no such file or
-        #      directory .rcgu.o" / extern location missing / cc-rs can't
-        #      create .o? Cargo's incremental state on the per-PR target
-        #      dir is inconsistent.
-        #   2. Why inconsistent? A prior run was SIGKILL'd mid-compile and
-        #      left orphan .rmeta files (parts cargo had registered as built)
-        #      without the corresponding .rcgu.o codegen artifacts (which were
-        #      mid-write at the moment of the kill).
-        #   3. Why was it SIGKILL'd? concurrency.cancel-in-progress (line 22)
-        #      cancels the previous run as soon as a new commit lands on the
-        #      branch (and "Update branch" / strict-up-to-date triggers this
-        #      every time aprender main moves forward).
-        #   4. Why does this persist? The target dir is bind-mounted from a
-        #      per-PR persistent path /mnt/nvme-raid0/targets/aprender-ci/<PR>/,
-        #      so partial-compile state survives across runs.
-        #   5. Root cause: cargo's incremental state is not atomic-on-kill, so
-        #      a persistent shared target dir + cancel-in-progress = damage.
-        # Prevention (this step): BEFORE invoking cargo, check whether the
-        # immediately-preceding workflow run on this branch was cancelled. If
-        # yes, rm -rf the target dir contents. This is a one-time check at
-        # job start — NOT a retry-on-failure pattern (which the operator
-        # rejects under the "flake is not allowed" directive).
-        run: |
-          set -e
-          if [ -z "${{ github.event.pull_request.number }}" ]; then
-            echo "Not a PR run; skipping prior-cancel check"
-            exit 0
-          fi
-          # Find the immediately-preceding workflow run on this branch.
-          # status=completed filter excludes the current in-progress run.
-          PREV_CONCLUSION=$(gh api \
-            "repos/${GITHUB_REPOSITORY}/actions/runs?branch=${GITHUB_HEAD_REF}&status=completed&per_page=1" \
-            --jq '.workflow_runs[0].conclusion' 2>/dev/null || echo "")
-          echo "Previous run conclusion on ${GITHUB_HEAD_REF}: ${PREV_CONCLUSION:-<none>}"
-          if [ "$PREV_CONCLUSION" = "cancelled" ]; then
-            echo "::warning::Previous run was cancelled; nuking target dir to prevent cargo cancel-damage"
-            docker run --rm \
-              -v "/mnt/nvme-raid0/targets/aprender-ci/${PR_OR_REF}:/workspace/target" \
-              "$IMAGE" \
-              bash -c 'rm -rf /workspace/target/* /workspace/target/.[!.]* 2>/dev/null || true; ls -la /workspace/target/ || true'
-          else
-            echo "No cancel damage to clean (prior conclusion: ${PREV_CONCLUSION:-fresh-branch})"
-          fi
-        env:
-          GH_TOKEN: ${{ github.token }}
-      - name: Pre-build chown — fix per-RUN root ownership
-        # Root cause (five-whys):
-        #   1. Why do fresh runs sometimes fail with "failed to create
-        #      /workspace/target/debug" / "No such file or directory"?
-        #      Cargo (running as user 1000 inside the container) can't
-        #      write to /workspace/target/debug.
-        #   2. Why can't it write? The bind-mount source dir on the host
-        #      (/mnt/nvme-raid0/targets/aprender-ci/<PR>/run-<RUN_ID>) is
-        #      owned by root:root.
-        #   3. Why is it root-owned? Docker's bind-mount creates missing
-        #      host directories with the daemon's uid (root). Per-RUN
-        #      paths are always fresh, so this fires every run.
-        #   4. Why didn't this happen before? Pre-#1693 the per-PR (not
-        #      per-RUN) path persisted across runs, and the downstream
-        #      "post-job cleanup" docker chown step fixed ownership for
-        #      the NEXT run's git-clean. Per-RUN paths invalidate that —
-        #      each run gets a brand-new root-owned dir.
-        #   5. Root cause: the chown step runs AFTER cargo, not BEFORE.
-        #      First-runs always fail; reruns appear to work only when
-        #      the previous run's belated chown fixed the now-stale dir.
-        # Fix (this step): docker run as root, chown the per-RUN target
-        # dir + cargo registry to noah:1000 BEFORE the cargo step.
-        # Idempotent — `|| true` tolerates dirs that are already
-        # noah-owned (e.g. a rerun of the same run-id).
-        run: |
-          docker run --rm \
-            -v "/mnt/nvme-raid0/targets/aprender-ci/${PR_OR_REF}/run-${GITHUB_RUN_ID}:/workspace/target" \
-            -v "/mnt/nvme-raid0/cargo-ci/registry/${PR_OR_REF}:/usr/local/cargo/registry" \
-            "$IMAGE" \
-            bash -c 'chown -R 1000:1000 /workspace/target /usr/local/cargo/registry 2>/dev/null || true'
-      - name: Workspace lib tests (25,300+)
-        # Excluded: aprender-gpu (cuBLAS), aprender-cuda-edge (CUDA), aprender-compute (SIMD SIGSEGV at exit)
-        # Timeout: 75min (was 55, was 40).
-        # 2026-05-15: bumped to 75min after the P0 per-run target-dir fix
-        # (#1693) eliminated cargo-incremental cross-run warmth. Cold
-        # compiles now happen on every run; sccache covers codegen
-        # (~80% hit rate on warm cache) but cargo's metadata + linking +
-        # test binaries still cost ~40-50min cold. Under runner-pool
-        # saturation (7+ concurrent CI runs) we observed 55min hits
-        # exactly at the timeout — runs 25919246467 / 25919258460 /
-        # sibling PRs failed simultaneously at 55:00.0.
-        timeout-minutes: 75
-        run: |
-          docker run --rm \
-          -e CI -e GITHUB_ACTIONS -e GITHUB_REF -e GITHUB_SHA -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_EVENT_NAME -e GITHUB_WORKFLOW \
-            -v "${GITHUB_WORKSPACE}:/workspace" \
-            -v "/mnt/nvme-raid0/cargo-ci/registry/${PR_OR_REF}:/usr/local/cargo/registry" \
-            -v "/mnt/nvme-raid0/targets/aprender-ci/${PR_OR_REF}/run-${GITHUB_RUN_ID}:/workspace/target" \
-            -v "/home/noah/data/sccache:/sccache" \
-            -w /workspace \
-            -e CARGO_TARGET_DIR=/workspace/target \
-            -e RUSTC_WRAPPER=rustc-sccache \
-            -e SCCACHE_DIR=/sccache \
-            -e CARGO_INCREMENTAL=0 \
-            -e CARGO_BUILD_JOBS=8 \
-            -e CARGO_PROFILE_TEST_DEBUG=line-tables-only \
-            -e CARGO_PROFILE_DEV_DEBUG=line-tables-only \
-            "$IMAGE" \
-            cargo test --workspace --lib --exclude aprender-gpu --exclude aprender-cuda-edge --exclude aprender-compute
-      - name: Compute tests (tolerate SIGSEGV at exit — all tests pass but harness crashes on cleanup)
-        run: |
-          docker run --rm \
-          -e CI -e GITHUB_ACTIONS -e GITHUB_REF -e GITHUB_SHA -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_EVENT_NAME -e GITHUB_WORKFLOW \
-            -v "${GITHUB_WORKSPACE}:/workspace" \
-            -v "/mnt/nvme-raid0/cargo-ci/registry/${PR_OR_REF}:/usr/local/cargo/registry" \
-            -v "/mnt/nvme-raid0/targets/aprender-ci/${PR_OR_REF}/run-${GITHUB_RUN_ID}:/workspace/target" \
-            -v "/home/noah/data/sccache:/sccache" \
-            -w /workspace \
-            -e CARGO_TARGET_DIR=/workspace/target \
-            -e RUSTC_WRAPPER=rustc-sccache \
-            -e SCCACHE_DIR=/sccache \
-            -e CARGO_INCREMENTAL=0 \
-            -e CARGO_BUILD_JOBS=8 \
-            "$IMAGE" \
-            bash -c 'cargo test -p aprender-compute --lib 2>&1 | tee /tmp/compute-test.log; grep -q "test result.*0 failed" /tmp/compute-test.log'
-      - name: Integration tests
-        run: |
-          docker run --rm \
-          -e CI -e GITHUB_ACTIONS -e GITHUB_REF -e GITHUB_SHA -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_EVENT_NAME -e GITHUB_WORKFLOW \
-            -v "${GITHUB_WORKSPACE}:/workspace" \
-            -v "/mnt/nvme-raid0/cargo-ci/registry/${PR_OR_REF}:/usr/local/cargo/registry" \
-            -v "/mnt/nvme-raid0/targets/aprender-ci/${PR_OR_REF}/run-${GITHUB_RUN_ID}:/workspace/target" \
-            -v "/home/noah/data/sccache:/sccache" \
-            -w /workspace \
-            -e CARGO_TARGET_DIR=/workspace/target \
-            -e RUSTC_WRAPPER=rustc-sccache \
-            -e SCCACHE_DIR=/sccache \
-            -e CARGO_INCREMENTAL=0 \
-            -e CARGO_BUILD_JOBS=8 \
-            "$IMAGE" \
-            bash -c 'cargo test -p aprender-core --test monorepo_invariants && cargo test -p aprender-core --test readme_contract && cargo test -p apr-cli --test cli_commands'
-      - name: Build.rs crate-root escape check (v0.31.1 yank guard)
-        # Static Poka-Yoke: flags build.rs files that panic on files outside
-        # CARGO_MANIFEST_DIR, which break `cargo install` from crates.io.
-        # See scripts/check_build_rs_paths.sh for the full rationale.
-        run: |
-          docker run --rm \
-          -e CI -e GITHUB_ACTIONS -e GITHUB_REF -e GITHUB_SHA -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_EVENT_NAME -e GITHUB_WORKFLOW \
-            -v "${GITHUB_WORKSPACE}:/workspace" \
-            -w /workspace \
-            "$IMAGE" \
-            bash scripts/check_build_rs_paths.sh
-      - name: Fix file ownership (container runs as root, runner as noah:1000)
-        if: always()
-        run: |
-          # Five-whys: Docker container creates files as root on bind-mounted
-          # workspace. Runner (noah:1000) can't git-clean them on next run
-          # → checkout fails → CI breaks. This runs inside the container
-          # (as root) restoring host ownership for subsequent bare-metal jobs.
-          docker run --rm \
-          -e CI -e GITHUB_ACTIONS -e GITHUB_REF -e GITHUB_SHA -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_EVENT_NAME -e GITHUB_WORKFLOW \
-            -v "${GITHUB_WORKSPACE}:/workspace" \
-            -v "/mnt/nvme-raid0/cargo-ci/registry/${PR_OR_REF}:/usr/local/cargo/registry" \
-            -v "/mnt/nvme-raid0/targets/aprender-ci/${PR_OR_REF}/run-${GITHUB_RUN_ID}:/workspace/target" \
-            "$IMAGE" \
-            bash -c 'chown -R 1000:1000 /workspace || true; chown -R 1000:1000 /usr/local/cargo/registry || true; chown -R 1000:1000 /workspace/target || true'
-
-  # Top-level gate: satisfies org ruleset "Green Main" which requires check named "gate".
-  # The reusable workflow produces "ci / gate" but rulesets need exact match on "gate".
+    - uses: actions/checkout@v4
+    - name: Pull sovereign-ci image (with retry + local-cache fallback)
+      run: "if docker image inspect \"$IMAGE\" > /dev/null 2>&1; then\n  echo \"Image\
+        \ $IMAGE already cached locally \u2014 skipping pull\"\n  echo \"(local cache\
+        \ is registry-outage-tolerant; nightly rebuild keeps it fresh)\"\n  exit 0\n\
+        fi\nmax_attempts=15\ndelay=4\nfor i in $(seq 1 $max_attempts); do\n  if docker\
+        \ pull \"$IMAGE\"; then\n    echo \"Image pulled successfully on attempt $i\"\
+        \n    exit 0\n  fi\n  if [ $i -eq $max_attempts ]; then\n    echo \"::error::Registry\
+        \ localhost:5000 unreachable after $max_attempts attempts (~13min) AND image\
+        \ not in local cache\"\n    echo \"::error::Suggests paiml/infra runner-side\
+        \ registry restart + initial image seed needed\"\n    exit 1\n  fi\n  echo\
+        \ \"Pull attempt $i/$max_attempts failed; sleeping ${delay}s\"\n  sleep \"\
+        $delay\"\n  delay=$((delay + 6))  # linear backoff: 4,10,16,22,28,34,...\n\
+        done\n"
+    - name: Pre-flight target-dir consistency check
+      run: "set -e\nif [ -z \"${{ github.event.pull_request.number }}\" ]; then\n\
+        \  echo \"Not a PR run; skipping prior-cancel check\"\n  exit 0\nfi\n# Find\
+        \ the immediately-preceding workflow run on this branch.\n# status=completed\
+        \ filter excludes the current in-progress run.\nPREV_CONCLUSION=$(gh api \\\
+        \n  \"repos/${GITHUB_REPOSITORY}/actions/runs?branch=${GITHUB_HEAD_REF}&status=completed&per_page=1\"\
+        \ \\\n  --jq '.workflow_runs[0].conclusion' 2>/dev/null || echo \"\")\necho\
+        \ \"Previous run conclusion on ${GITHUB_HEAD_REF}: ${PREV_CONCLUSION:-<none>}\"\
+        \nif [ \"$PREV_CONCLUSION\" = \"cancelled\" ]; then\n  echo \"::warning::Previous\
+        \ run was cancelled; nuking target dir to prevent cargo cancel-damage\"\n\
+        \  docker run --rm \\\n    -v \"/mnt/nvme-raid0/targets/aprender-ci/${PR_OR_REF}:/workspace/target\"\
+        \ \\\n    \"$IMAGE\" \\\n    bash -c 'rm -rf /workspace/target/* /workspace/target/.[!.]*\
+        \ 2>/dev/null || true; ls -la /workspace/target/ || true'\nelse\n  echo \"\
+        No cancel damage to clean (prior conclusion: ${PREV_CONCLUSION:-fresh-branch})\"\
+        \nfi\n"
+      env:
+        GH_TOKEN: ${{ github.token }}
+    - name: "Pre-build chown \u2014 fix per-RUN root ownership"
+      run: "docker run --rm \\\n  -v \"/mnt/nvme-raid0/targets/aprender-ci/${PR_OR_REF}/run-${GITHUB_RUN_ID}:/workspace/target\"\
+        \ \\\n  -v \"/mnt/nvme-raid0/cargo-ci/registry/${PR_OR_REF}:/usr/local/cargo/registry\"\
+        \ \\\n  \"$IMAGE\" \\\n  bash -c 'chown -R 1000:1000 /workspace/target /usr/local/cargo/registry\
+        \ 2>/dev/null || true'\n"
+    - name: Workspace lib tests (25,300+)
+      timeout-minutes: 75
+      run: "docker run --rm \\\n-e CI -e GITHUB_ACTIONS -e GITHUB_REF -e GITHUB_SHA\
+        \ -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_EVENT_NAME -e GITHUB_WORKFLOW\
+        \ \\\n  -v \"${GITHUB_WORKSPACE}:/workspace\" \\\n  -v \"/mnt/nvme-raid0/cargo-ci/registry/${PR_OR_REF}:/usr/local/cargo/registry\"\
+        \ \\\n  -v \"/mnt/nvme-raid0/targets/aprender-ci/${PR_OR_REF}/run-${GITHUB_RUN_ID}:/workspace/target\"\
+        \ \\\n  -v \"/home/noah/data/sccache:/sccache\" \\\n  -w /workspace \\\n \
+        \ -e CARGO_TARGET_DIR=/workspace/target \\\n  -e RUSTC_WRAPPER=rustc-sccache\
+        \ \\\n  -e SCCACHE_DIR=/sccache \\\n  -e CARGO_INCREMENTAL=0 \\\n  -e CARGO_BUILD_JOBS=8\
+        \ \\\n  -e CARGO_PROFILE_TEST_DEBUG=line-tables-only \\\n  -e CARGO_PROFILE_DEV_DEBUG=line-tables-only\
+        \ \\\n  \"$IMAGE\" \\\n  cargo test --workspace --lib --exclude aprender-gpu\
+        \ --exclude aprender-cuda-edge --exclude aprender-compute\n"
+    - name: "Compute tests (tolerate SIGSEGV at exit \u2014 all tests pass but harness\
+        \ crashes on cleanup)"
+      run: "docker run --rm \\\n-e CI -e GITHUB_ACTIONS -e GITHUB_REF -e GITHUB_SHA\
+        \ -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_EVENT_NAME -e GITHUB_WORKFLOW\
+        \ \\\n  -v \"${GITHUB_WORKSPACE}:/workspace\" \\\n  -v \"/mnt/nvme-raid0/cargo-ci/registry/${PR_OR_REF}:/usr/local/cargo/registry\"\
+        \ \\\n  -v \"/mnt/nvme-raid0/targets/aprender-ci/${PR_OR_REF}/run-${GITHUB_RUN_ID}:/workspace/target\"\
+        \ \\\n  -v \"/home/noah/data/sccache:/sccache\" \\\n  -w /workspace \\\n \
+        \ -e CARGO_TARGET_DIR=/workspace/target \\\n  -e RUSTC_WRAPPER=rustc-sccache\
+        \ \\\n  -e SCCACHE_DIR=/sccache \\\n  -e CARGO_INCREMENTAL=0 \\\n  -e CARGO_BUILD_JOBS=8\
+        \ \\\n  \"$IMAGE\" \\\n  bash -c 'cargo test -p aprender-compute --lib 2>&1\
+        \ | tee /tmp/compute-test.log; grep -q \"test result.*0 failed\" /tmp/compute-test.log'\n"
+    - name: Integration tests
+      run: "docker run --rm \\\n-e CI -e GITHUB_ACTIONS -e GITHUB_REF -e GITHUB_SHA\
+        \ -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_EVENT_NAME -e GITHUB_WORKFLOW\
+        \ \\\n  -v \"${GITHUB_WORKSPACE}:/workspace\" \\\n  -v \"/mnt/nvme-raid0/cargo-ci/registry/${PR_OR_REF}:/usr/local/cargo/registry\"\
+        \ \\\n  -v \"/mnt/nvme-raid0/targets/aprender-ci/${PR_OR_REF}/run-${GITHUB_RUN_ID}:/workspace/target\"\
+        \ \\\n  -v \"/home/noah/data/sccache:/sccache\" \\\n  -w /workspace \\\n \
+        \ -e CARGO_TARGET_DIR=/workspace/target \\\n  -e RUSTC_WRAPPER=rustc-sccache\
+        \ \\\n  -e SCCACHE_DIR=/sccache \\\n  -e CARGO_INCREMENTAL=0 \\\n  -e CARGO_BUILD_JOBS=8\
+        \ \\\n  \"$IMAGE\" \\\n  bash -c 'cargo test -p aprender-core --test monorepo_invariants\
+        \ && cargo test -p aprender-core --test readme_contract && cargo test -p apr-cli\
+        \ --test cli_commands'\n"
+    - name: Build.rs crate-root escape check (v0.31.1 yank guard)
+      run: "docker run --rm \\\n-e CI -e GITHUB_ACTIONS -e GITHUB_REF -e GITHUB_SHA\
+        \ -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_EVENT_NAME -e GITHUB_WORKFLOW\
+        \ \\\n  -v \"${GITHUB_WORKSPACE}:/workspace\" \\\n  -w /workspace \\\n  \"\
+        $IMAGE\" \\\n  bash scripts/check_build_rs_paths.sh\n"
+    - name: Fix file ownership (container runs as root, runner as noah:1000)
+      if: always()
+      run: "# Five-whys: Docker container creates files as root on bind-mounted\n\
+        # workspace. Runner (noah:1000) can't git-clean them on next run\n# \u2192\
+        \ checkout fails \u2192 CI breaks. This runs inside the container\n# (as root)\
+        \ restoring host ownership for subsequent bare-metal jobs.\ndocker run --rm\
+        \ \\\n-e CI -e GITHUB_ACTIONS -e GITHUB_REF -e GITHUB_SHA -e GITHUB_REPOSITORY\
+        \ -e GITHUB_RUN_ID -e GITHUB_EVENT_NAME -e GITHUB_WORKFLOW \\\n  -v \"${GITHUB_WORKSPACE}:/workspace\"\
+        \ \\\n  -v \"/mnt/nvme-raid0/cargo-ci/registry/${PR_OR_REF}:/usr/local/cargo/registry\"\
+        \ \\\n  -v \"/mnt/nvme-raid0/targets/aprender-ci/${PR_OR_REF}/run-${GITHUB_RUN_ID}:/workspace/target\"\
+        \ \\\n  \"$IMAGE\" \\\n  bash -c 'chown -R 1000:1000 /workspace || true; chown\
+        \ -R 1000:1000 /usr/local/cargo/registry || true; chown -R 1000:1000 /workspace/target\
+        \ || true'\n"
   gate:
-    runs-on: [self-hosted, X64, Linux]
-    needs: [ci, workspace-test]
+    runs-on: ubuntu-latest
+    needs:
+    - ci
+    - workspace-test
     if: always()
     steps:
-      - name: Check required jobs
-        run: |
-          if [ "${{ needs.ci.result }}" != "success" ]; then
-            echo "ci failed: ${{ needs.ci.result }}"
-            exit 1
-          fi
-          if [ "${{ needs.workspace-test.result }}" != "success" ]; then
-            echo "workspace-test failed: ${{ needs.workspace-test.result }}"
-            exit 1
-          fi
-          echo "All required jobs passed"
-
-  # Refactored to explicit docker run for the same registry-flake reason
-  # documented above the workspace-test job.
+    - name: Check required jobs
+      run: "if [ \"${{ needs.ci.result }}\" != \"success\" ]; then\n  echo \"ci failed:\
+        \ ${{ needs.ci.result }}\"\n  exit 1\nfi\nif [ \"${{ needs.workspace-test.result\
+        \ }}\" != \"success\" ]; then\n  echo \"workspace-test failed: ${{ needs.workspace-test.result\
+        \ }}\"\n  exit 1\nfi\necho \"All required jobs passed\"\n"
   mutants:
-    runs-on: [self-hosted, X64, Linux]
+    runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 120
-    needs: [gate]
+    needs:
+    - gate
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     env:
       IMAGE: localhost:5000/sovereign-ci:stable
     steps:
-      - uses: actions/checkout@v4
-      - name: Pull sovereign-ci image (with retry + local-cache fallback)
-        # Same two-layer resilience as workspace-test — see that job for full context.
-        run: |
-          if docker image inspect "$IMAGE" > /dev/null 2>&1; then
-            echo "Image $IMAGE already cached locally — skipping pull"
-            exit 0
-          fi
-          max_attempts=15
-          delay=4
-          for i in $(seq 1 $max_attempts); do
-            if docker pull "$IMAGE"; then
-              echo "Image pulled successfully on attempt $i"
-              exit 0
-            fi
-            if [ $i -eq $max_attempts ]; then
-              echo "::error::Registry localhost:5000 unreachable after $max_attempts attempts AND image not in local cache"
-              exit 1
-            fi
-            echo "Pull attempt $i/$max_attempts failed; sleeping ${delay}s"
-            sleep "$delay"
-            delay=$((delay + 6))
-          done
-      - name: Install cargo-mutants
-        run: |
-          docker run --rm \
-          -e CI -e GITHUB_ACTIONS -e GITHUB_REF -e GITHUB_SHA -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_EVENT_NAME -e GITHUB_WORKFLOW \
-            -v "${GITHUB_WORKSPACE}:/workspace" \
-            -w /workspace \
-            "$IMAGE" \
-            cargo install cargo-mutants --locked
-      - name: Run mutation testing
-        continue-on-error: true
-        run: |
-          docker run --rm \
-          -e CI -e GITHUB_ACTIONS -e GITHUB_REF -e GITHUB_SHA -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_EVENT_NAME -e GITHUB_WORKFLOW \
-            -v "${GITHUB_WORKSPACE}:/workspace" \
-            -w /workspace \
-            "$IMAGE" \
-            cargo mutants --no-times --timeout 300 --in-place -- --lib
-      - name: Upload mutation results
-        uses: actions/upload-artifact@v7
-        with:
-          name: mutation-results
-          path: mutants.out/
+    - uses: actions/checkout@v4
+    - name: Pull sovereign-ci image (with retry + local-cache fallback)
+      run: "if docker image inspect \"$IMAGE\" > /dev/null 2>&1; then\n  echo \"Image\
+        \ $IMAGE already cached locally \u2014 skipping pull\"\n  exit 0\nfi\nmax_attempts=15\n\
+        delay=4\nfor i in $(seq 1 $max_attempts); do\n  if docker pull \"$IMAGE\"\
+        ; then\n    echo \"Image pulled successfully on attempt $i\"\n    exit 0\n\
+        \  fi\n  if [ $i -eq $max_attempts ]; then\n    echo \"::error::Registry localhost:5000\
+        \ unreachable after $max_attempts attempts AND image not in local cache\"\n\
+        \    exit 1\n  fi\n  echo \"Pull attempt $i/$max_attempts failed; sleeping\
+        \ ${delay}s\"\n  sleep \"$delay\"\n  delay=$((delay + 6))\ndone\n"
+    - name: Install cargo-mutants
+      run: "docker run --rm \\\n-e CI -e GITHUB_ACTIONS -e GITHUB_REF -e GITHUB_SHA\
+        \ -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_EVENT_NAME -e GITHUB_WORKFLOW\
+        \ \\\n  -v \"${GITHUB_WORKSPACE}:/workspace\" \\\n  -w /workspace \\\n  \"\
+        $IMAGE\" \\\n  cargo install cargo-mutants --locked\n"
+    - name: Run mutation testing
+      continue-on-error: true
+      run: "docker run --rm \\\n-e CI -e GITHUB_ACTIONS -e GITHUB_REF -e GITHUB_SHA\
+        \ -e GITHUB_REPOSITORY -e GITHUB_RUN_ID -e GITHUB_EVENT_NAME -e GITHUB_WORKFLOW\
+        \ \\\n  -v \"${GITHUB_WORKSPACE}:/workspace\" \\\n  -w /workspace \\\n  \"\
+        $IMAGE\" \\\n  cargo mutants --no-times --timeout 300 --in-place -- --lib\n"
+    - name: Upload mutation results
+      uses: actions/upload-artifact@v7
+      with:
+        name: mutation-results
+        path: mutants.out/
